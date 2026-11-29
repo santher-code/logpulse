@@ -7,8 +7,8 @@ all: logpulse loggen
 loggen: src/loggen.cpp
 	$(CXX) $(CXXFLAGS) src/loggen.cpp -o loggen
 
-logpulse: src/main.cpp
-	$(CXX) $(CXXFLAGS) src/main.cpp -o logpulse $(LDFLAGS)
+logpulse: src/main.cpp src/parser.cpp src/parser.hpp
+	$(CXX) $(CXXFLAGS) src/main.cpp src/parser.cpp -o logpulse $(LDFLAGS)
 
 gen: loggen
 	./loggen -o data/access.log -n 1000000
