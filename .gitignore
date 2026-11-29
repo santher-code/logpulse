@@ -1,0 +1,5 @@
+logpulse
+loggen
+data/*.log
+data/*.log.*
+*.csv
