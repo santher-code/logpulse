@@ -3,15 +3,18 @@
 #include <string>
 #include <algorithm>
 #include <iomanip>
+#include <chrono>
 #include <cstring>
 #include <csignal>
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/mman.h>
 #include <sys/wait.h>
+#include <ncurses.h>
 #include "parser.hpp"
 #include "worker.hpp"
 #include "ipc.hpp"
+#include "ui.hpp"
 
 volatile sig_atomic_t senal_salida = 0;
 volatile sig_atomic_t senal_hijo = 0;
@@ -72,7 +75,6 @@ int main(int argc, char* argv[]) {
         archivos.resize(MAX_TRABAJADORES);
     }
 
-    // 1. Configurar manejadores de señales con sigaction
     struct sigaction sa_exit{};
     sa_exit.sa_handler = manejar_salida;
     sigemptyset(&sa_exit.sa_mask);
@@ -85,8 +87,7 @@ int main(int argc, char* argv[]) {
     sa_chld.sa_flags = SA_RESTART;
     sigaction(SIGCHLD, &sa_chld, nullptr);
 
-    // 2. Crear Memoria Compartida POSIX + Semáforo pshared=1
-    shm_unlink(NOMBRE_SHM); // Limpiar residuo previo si existiera
+    shm_unlink(NOMBRE_SHM);
     int fd_shm = shm_open(NOMBRE_SHM, O_CREAT | O_RDWR, 0666);
     if (fd_shm < 0) {
         perror("shm_open");
@@ -108,7 +109,6 @@ int main(int argc, char* argv[]) {
     sem_init(&shm->semaforo, 1, 1);
     shm->num_trabajadores = static_cast<int>(archivos.size());
 
-    // 3. Crear tubería de estado
     int tuberia[2];
     if (pipe(tuberia) < 0) {
         perror("pipe");
@@ -116,7 +116,6 @@ int main(int argc, char* argv[]) {
     }
     fcntl(tuberia[0], F_SETFL, O_NONBLOCK);
 
-    // 4. Lanzar un proceso trabajador (fork) por cada archivo
     std::vector<pid_t> pids_hijos(archivos.size(), -1);
     for (size_t i = 0; i < archivos.size(); ++i) {
         pid_t pid = fork();
@@ -125,9 +124,7 @@ int main(int argc, char* argv[]) {
             return 1;
         }
         if (pid == 0) {
-            // Proceso Hijo (Trabajador)
             close(tuberia[0]);
-            // Restaurar señales por defecto en el hijo para que el coordinador controle
             std::signal(SIGINT, SIG_IGN);
             ejecutar_trabajador_proceso(static_cast<int>(i), archivos[i], modo, num_hilos, shm, tuberia[1]);
             munmap(shm, sizeof(MemoriaCompartida));
@@ -137,19 +134,22 @@ int main(int argc, char* argv[]) {
     }
     close(tuberia[1]);
 
-    std::cout << "[Coordinador PID " << getpid() << "] Iniciado en modo '" << modo
-              << "' con " << archivos.size() << " trabajador(es).\n";
+    iniciar_ncurses();
+    auto t_inicio = std::chrono::steady_clock::now();
+    std::string ultimo_evento = "Esperando...";
+    std::string mensaje_usuario = "Listo";
+    bool tiempo_congelado = false;
+    double tiempo_final = 0.0;
 
-    // 5. Bucle de supervisión del Coordinador
     while (!senal_salida) {
-        // Leer mensajes de estado de la tubería
+        // 1. Leer eventos de estado de la tubería
         MensajePipe msg{};
         while (read(tuberia[0], &msg, sizeof(msg)) == sizeof(msg)) {
-            std::cout << "[Pipe] Trabajador #" << msg.indice_trabajador
-                      << " (PID " << msg.pid << ") -> " << msg.evento << "\n";
+            ultimo_evento = "#" + std::to_string(msg.indice_trabajador) +
+                            " (PID " + std::to_string(msg.pid) + ") " + msg.evento;
         }
 
-        // Revisar si algún hijo murió (SIGCHLD)
+        // 2. Detectar si algún trabajador murió (SIGCHLD)
         if (senal_hijo) {
             senal_hijo = 0;
             int status = 0;
@@ -160,8 +160,8 @@ int main(int argc, char* argv[]) {
                         sem_wait(&shm->semaforo);
                         if (WIFSIGNALED(status) || shm->slots[i].estado != ESTADO_TERMINADO) {
                             shm->slots[i].estado = ESTADO_CAIDO;
-                            std::cout << "[ALERTA] Trabajador #" << i << " (PID " << muerto
-                                      << ") cayo inesperadamente!\n";
+                            mensaje_usuario = "ALERTA: Trabajador #" + std::to_string(i) +
+                                              " (PID " + std::to_string(muerto) + ") cayo!";
                         }
                         sem_post(&shm->semaforo);
                     }
@@ -169,30 +169,43 @@ int main(int argc, char* argv[]) {
             }
         }
 
-        // Mostrar resumen rápido en consola
+        // 3. Leer teclado no bloqueante
+        int tecla = getch();
+        if (tecla == 'q' || tecla == 'Q') {
+            break;
+        } else if (tecla == 'p' || tecla == 'P') {
+            shm->pausado = !shm->pausado;
+            mensaje_usuario = shm->pausado ? "Ejecucion pausada" : "Ejecucion reanudada";
+        } else if (tecla == 'e' || tecla == 'E') {
+            mensaje_usuario = exportar_metricas_csv(shm);
+        }
+
+        // 4. Calcular tiempo transcurrido (se congela si todos terminaron en modo lote)
+        int activos = 0;
         sem_wait(&shm->semaforo);
-        uint64_t total_req = 0, total_err = 0, activos = 0;
         for (int i = 0; i < shm->num_trabajadores; ++i) {
-            total_req += shm->slots[i].total_peticiones;
-            total_err += shm->slots[i].codigos_4xx + shm->slots[i].codigos_5xx;
             if (shm->slots[i].estado == ESTADO_EJECUTANDO || shm->slots[i].estado == ESTADO_INICIANDO) {
                 activos++;
             }
         }
         sem_post(&shm->semaforo);
 
-        std::cout << "\r[Estado] Activos: " << activos << "/" << shm->num_trabajadores
-                  << " | Peticiones: " << total_req
-                  << " | Errores HTTP (4xx/5xx): " << total_err << "   " << std::flush;
-
+        double transcurrido = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_inicio).count();
         if (modo == "lote" && activos == 0) {
-            break;
+            if (!tiempo_congelado) {
+                tiempo_final = transcurrido;
+                tiempo_congelado = true;
+                mensaje_usuario = "Lote finalizado. Presiona [e] CSV o [q] salir";
+            }
+            transcurrido = tiempo_final;
         }
-        usleep(500000);
+
+        dibujar_panel(shm, modo, num_hilos, transcurrido, ultimo_evento, mensaje_usuario);
+        usleep(100000); // Refresco 10 veces por segundo
     }
 
-    // 6. Cierre limpio
-    std::cout << "\n[Coordinador] Cerrando procesos y liberando recursos...\n";
+    cerrar_ncurses();
+
     shm->terminar = true;
     for (pid_t pid : pids_hijos) {
         if (pid > 0) {
@@ -203,6 +216,6 @@ int main(int argc, char* argv[]) {
     sem_destroy(&shm->semaforo);
     munmap(shm, sizeof(MemoriaCompartida));
     shm_unlink(NOMBRE_SHM);
-    std::cout << "[Coordinador] Recursos liberados. /dev/shm limpio.\n";
+    std::cout << "[LogPulse] Cierre limpio completado.\n";
     return 0;
 }
