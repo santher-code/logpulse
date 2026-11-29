@@ -3,6 +3,7 @@
 
 #include <string>
 #include "parser.hpp"
+#include "ipc.hpp"
 
 struct ResultadoEjecucion {
     MetricasParciales metricas;
@@ -16,5 +17,14 @@ long obtener_vmrss_kb();
 
 ResultadoEjecucion ejecutar_lote_mmap(const std::string& ruta, int num_hilos);
 ResultadoEjecucion ejecutar_lote_read(const std::string& ruta, int num_hilos);
+
+void ejecutar_trabajador_proceso(
+    int indice,
+    const std::string& ruta,
+    const std::string& modo,
+    int num_hilos,
+    MemoriaCompartida* shm,
+    int fd_pipe_escritura
+);
 
 #endif
